@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="Nova" />
+<meta name="mobile-web-app-capable" content="yes" />
+<title>Nova</title>
+<link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%2314261D'/%3E%3Ctext x='50' y='66' font-size='54' font-family='Georgia,serif' fill='%23A9862F' text-anchor='middle'%3EN%3C/text%3E%3C/svg%3E" />
+<style>
+  html, body { margin: 0; padding: 0; background: #060714; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  input, select, textarea, button { font-family: inherit; }
+</style>
+<script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useRef } = React;
+
+const FONTS = `
+@import url('https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600&display=swap');
+@keyframes novaRing { 0% { transform: scale(0.9); opacity: 0.55; } 100% { transform: scale(1.9); opacity: 0; } }
+@keyframes novaRing2 { 0% { transform: scale(0.9); opacity: 0.4; } 100% { transform: scale(2.4); opacity: 0; } }
+`;
+
+const COLORS = {
+  paper: "#EFEAD8", paperLine: "#C9C0A8", cover: "#14261D", ink: "#1E2B23",
+  brass: "#A9862F", brassLight: "#C9A64F", red: "#8C2F2F", green: "#2F6B4F", muted: "#6E6852",
+};
+const DEFAULT_SHEETS = ["Zen Enterprises", "Personal", "Expenses"];
+const SHEET_COLORS = [
+  { bg: "#8C2F2F", light: "#F3E4E1" }, { bg: "#2F6B4F", light: "#E4EEE7" },
+  { bg: "#A9862F", light: "#F3ECDC" }, { bg: "#2F5A8C", light: "#E2EAF3" },
+  { bg: "#6B3F8C", light: "#EBE2F3" }, { bg: "#8C6B2F", light: "#F3EADD" },
+];
+
+function uid() { return Math.random().toString(36).slice(2, 10) + Date.now().toString(36); }
+function formatINR(n) { return "₹" + Math.abs(n).toLocaleString("en-IN", { maximumFractionDigits: 2 }); }
+function todayStr() { return new Date().toISOString().slice(0, 10); }
+
+function storageGet(key, fallback) {
+  try {
+    const v = localStorage.getItem(key);
+    if (v === null) return fallback;
+    return JSON.parse(v);
+  } catch (e) { return fallback; }
+}
+function storageSet(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { console.error(e); }
+}
+
+function beep() {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const tone = (freq, start, dur) => {
+      const osc = ctx.createOscillator(); const gain = ctx.createGain();
+      osc.type = "sine"; osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.0001, ctx.currentTime + start);
+      gain.gain.exponentialRampToValueAtTime(0.2, ctx.currentTime + start + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + start + dur);
+      osc.connect(gain); gain.connect(ctx.destination);
+      osc.start(ctx.currentTime + start); osc.stop(ctx.currentTime + start + dur);
+    };
+    tone(880, 0, 0.18); tone(1108, 0.2, 0.22);
+  } catch (e) {}
+}
+
+function compressImage(file, maxWidth = 900, quality = 0.72) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const scale = Math.min(1, maxWidth / img.width);
+        const canvas = document.createElement("canvas");
+        canvas.width = img.width * scale; canvas.height = img.height * scale;
+        canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL("image/jpeg", quality));
+      };
+      img.onerror = reject; img.src = reader.result;
+    };
+    reader.onerror = reject; reader.readAsDataURL(file);
+  });
+}
+
+function parseExcelFile(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      try {
+        const wb = XLSX.read(e.target.result, { type: "array" });
+        const sheet = wb.Sheets[wb.SheetNames[0]];
+        const rows = XLSX.utils.sheet_to_json(sheet, { defval: "" });
+        const parsed = rows.map((row) => {
+          const keys = Object.keys(row).reduce((acc, k) => { acc[k.trim().toLowerCase()] = row[k]; return acc; }, {});
+          const descVal = keys["description"] ?? keys["desc"] ?? keys["particulars"] ?? keys["item"] ?? "";
+          let amountVal = parseFloat(String(keys["amount"] ?? keys["amt"] ?? keys["value"] ?? "").replace(/[^0-9.-]/g, ""));
+          let typeVal = String(keys["type"] ?? "").trim().toLowerCase();
+          if (!typeVal) typeVal = amountVal < 0 ? "out" : "in";
+          else typeVal = ["credit", "in", "income", "deposit"].includes(typeVal) ? "in" : "out";
+          let dateVal = keys["date"] ?? "";
+          if (dateVal instanceof Date) dateVal = dateVal.toISOString().slice(0, 10);
+          else if (typeof dateVal === "number") {
+            const d = XLSX.SSF.parse_date_code(dateVal);
+            dateVal = d ? `${d.y}-${String(d.m).padStart(2, "0")}-${String(d.d).padStart(2, "0")}` : todayStr();
+          } else if (!dateVal) dateVal = todayStr();
+          return { desc: String(descVal).trim(), amount: Math.abs(amountVal) || 0, type: typeVal, date: String(dateVal) };
+        }).filter((r) => r.desc && r.amount > 0);
+        resolve(parsed);
+      } catch (err) { reject(err); }
+    };
+    reader.onerror = reject; reader.readAsArrayBuffer(file);
+  });
+}
+
+function Icon({ d, size = 16, stroke = "currentColor", fill = "none" }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill={fill} stroke={stroke} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d={d} />
+    </svg>
+  );
+}
+const I = {
+  plus: (p) => <Icon {...p} d="M12 5v14M5 12h14" />,
+  trash: (p) => <Icon {...p} d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13" />,
+  mic: (p) => <Icon {...p} d="M12 3a3 3 0 013 3v6a3 3 0 01-6 0V6a3 3 0 013-3zM6 11a6 6 0 0012 0M12 17v4" />,
+  square: (p) => <Icon {...p} d="M5 5h14v14H5z" />,
+  bell: (p) => <Icon {...p} d="M6 9a6 6 0 0112 0v5l2 3H4l2-3V9zM10 20a2 2 0 004 0" />,
+  book: (p) => <Icon {...p} d="M4 5a2 2 0 012-2h6v18H6a2 2 0 01-2-2V5zM20 5a2 2 0 00-2-2h-6v18h6a2 2 0 002-2V5z" />,
+  radio: (p) => <Icon {...p} d="M4 15a8 8 0 0116 0M12 12a1 1 0 100 2 1 1 0 000-2z" />,
+  clock: (p) => <Icon {...p} d="M12 2a10 10 0 100 20 10 10 0 000-20zM12 7v5l3 2" />,
+  alert: (p) => <Icon {...p} d="M12 2L2 21h20L12 2zM12 10v4M12 17h.01" />,
+  x: (p) => <Icon {...p} d="M18 6L6 18M6 6l12 12" />,
+  up: (p) => <Icon {...p} d="M3 17l6-6 4 4 8-8M15 7h6v6" />,
+  down: (p) => <Icon {...p} d="M3 7l6 6 4-4 8 8M15 17h6v-6" />,
+  scale: (p) => <Icon {...p} d="M12 3v18M5 8l-3 6a4 4 0 008 0l-3-6zM19 8l-3 6a4 4 0 008 0l-3-6zM3 8h6M15 8h6" />,
+  sparkle: (p) => <Icon {...p} d="M12 2l1.5 5.5L19 9l-5.5 1.5L12 16l-1.5-5.5L5 9l5.5-1.5L12 2z" />,
+  upload: (p) => <Icon {...p} d="M12 3v12M7 8l5-5 5 5M4 21h16" />,
+  camera: (p) => <Icon {...p} d="M4 8h4l2-3h4l2 3h4v11H4V8zM12 18a4 4 0 100-8 4 4 0 000 8z" />,
+  image: (p) => <Icon {...p} d="M4 4h16v16H4V4zM9 10a1.5 1.5 0 100-3 1.5 1.5 0 000 3zM20 16l-5-5-9 9" />,
+};
+
+function App() {
+  const [tab, setTab] = useState("ledger");
+  const [sheets, setSheets] = useState(() => storageGet("ledger:sheets", DEFAULT_SHEETS));
+  const [activeSheet, setActiveSheet] = useState(() => storageGet("ledger:sheets", DEFAULT_SHEETS)[0]);
+  const [entries, setEntries] = useState(() => storageGet("ledger:entries", []));
+  const [reminders, setReminders] = useState(() => storageGet("nova:reminders", []));
+  const [addingSheet, setAddingSheet] = useState(false);
+  const [newSheetName, setNewSheetName] = useState("");
+  const [desc, setDesc] = useState(""); const [amount, setAmount] = useState("");
+  const [type, setType] = useState("out"); const [date, setDate] = useState(todayStr());
+  const [pendingPhoto, setPendingPhoto] = useState(null);
+  const [photoBusy, setPhotoBusy] = useState(false);
+  const [importBusy, setImportBusy] = useState(false);
+  const [importMsg, setImportMsg] = useState("");
+  const [viewingPhoto, setViewingPhoto] = useState(null);
+  const fileInputRef = useRef(null); const excelInputRef = useRef(null);
+  const [listening, setListening] = useState(false);
+  const [transcript, setTranscript] = useState("");
+  const [reminderTime, setReminderTime] = useState("");
+  const recognitionRef = useRef(null);
+  const [speechSupported, setSpeechSupported] = useState(!!(window.SpeechRecognition || window.webkitSpeechRecognition));
+  const [notifPermission, setNotifPermission] = useState(typeof Notification !== "undefined" ? Notification.permission : "unsupported");
+
+  const addEntry = () => {
+    const amt = parseFloat(amount);
+    if (!desc.trim() || !amt || amt <= 0) return;
+    const id = uid();
+    const entry = { id, sheet: activeSheet, desc: desc.trim(), amount: amt, type, date, hasReceipt: !!pendingPhoto };
+    const next = [entry, ...entries];
+    setEntries(next); storageSet("ledger:entries", next);
+    if (pendingPhoto) storageSet(`receipt:${id}`, pendingPhoto);
+    setDesc(""); setAmount(""); setPendingPhoto(null);
+  };
+  const handlePhotoSelect = async (file) => {
+    if (!file) return; setPhotoBusy(true);
+    try { setPendingPhoto(await compressImage(file)); } catch (e) { console.error(e); }
+    setPhotoBusy(false);
+  };
+  const viewReceipt = (id) => { const v = storageGet(`receipt:${id}`, null); if (v) setViewingPhoto(v); };
+  const handleExcelImport = async (file) => {
+    if (!file) return; setImportBusy(true); setImportMsg("");
+    try {
+      const rows = await parseExcelFile(file);
+      if (rows.length === 0) setImportMsg("Couldn't find usable rows. Add Description, Amount, and optionally Type and Date columns.");
+      else {
+        const newEntries = rows.map((r) => ({ id: uid(), sheet: activeSheet, ...r }));
+        const next = [...newEntries, ...entries];
+        setEntries(next); storageSet("ledger:entries", next);
+        setImportMsg(`Imported ${rows.length} entr${rows.length === 1 ? "y" : "ies"} into ${activeSheet}.`);
+      }
+    } catch (e) { setImportMsg("Couldn't read that file."); }
+    setImportBusy(false);
+  };
+  const addSheet = () => {
+    const name = newSheetName.trim();
+    if (!name || sheets.includes(name)) return;
+    const next = [...sheets, name];
+    setSheets(next); storageSet("ledger:sheets", next);
+    setActiveSheet(name); setNewSheetName(""); setAddingSheet(false);
+  };
+  const deleteSheet = (name) => {
+    if (sheets.length <= 1) return;
+    const next = sheets.filter((s) => s !== name);
+    setSheets(next); storageSet("ledger:sheets", next);
+    if (activeSheet === name) setActiveSheet(next[0]);
+    const remaining = entries.filter((e) => e.sheet !== name);
+    setEntries(remaining); storageSet("ledger:entries", remaining);
+  };
+  const deleteEntry = (id) => {
+    const entry = entries.find((e) => e.id === id);
+    const next = entries.filter((e) => e.id !== id);
+    setEntries(next); storageSet("ledger:entries", next);
+    if (entry && entry.hasReceipt) localStorage.removeItem(`receipt:${id}`);
+  };
+  const sheetEntries = entries.filter((e) => e.sheet === activeSheet);
+  const totalIn = sheetEntries.filter((e) => e.type === "in").reduce((a, e) => a + e.amount, 0);
+  const totalOut = sheetEntries.filter((e) => e.type === "out").reduce((a, e) => a + e.amount, 0);
+  const balance = totalIn - totalOut;
+
+  const toggleMic = () => {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) return;
+    if (listening) { recognitionRef.current && recognitionRef.current.stop(); setListening(false); return; }
+    const rec = new SR(); rec.continuous = false; rec.interimResults = true; rec.lang = "en-IN";
+    rec.onresult = (ev) => { let text = ""; for (let i = 0; i < ev.results.length; i++) text += ev.results[i][0].transcript; setTranscript(text); };
+    rec.onend = () => setListening(false); rec.onerror = () => setListening(false);
+    recognitionRef.current = rec; rec.start(); setListening(true);
+  };
+  const requestNotif = () => { if (typeof Notification !== "undefined") Notification.requestPermission().then(setNotifPermission); };
+  const setQuickTime = (mins) => setReminderTime(new Date(Date.now() + mins * 60000).toISOString().slice(0, 16));
+  const addReminder = () => {
+    if (!transcript.trim() || !reminderTime) return;
+    const rem = { id: uid(), text: transcript.trim(), time: reminderTime, fired: false, created: Date.now() };
+    const next = [rem, ...reminders].sort((a, b) => new Date(a.time) - new Date(b.time));
+    setReminders(next); storageSet("nova:reminders", next);
+    setTranscript(""); setReminderTime("");
+  };
+  const deleteReminder = (id) => { const next = reminders.filter((r) => r.id !== id); setReminders(next); storageSet("nova:reminders", next); };
+  const remindersRef = useRef(reminders); remindersRef.current = reminders;
+
+  useEffect(() => {
+    const interval = setInterval(() => {
+      const now = Date.now(); const current = remindersRef.current; let changed = false;
+      const next = current.map((r) => {
+        if (!r.fired && new Date(r.time).getTime() <= now) {
+          changed = true; beep();
+          if (typeof Notification !== "undefined" && Notification.permission === "granted") { try { new Notification("Nova", { body: r.text }); } catch (e) {} }
+          return { ...r, fired: true };
+        }
+        return r;
+      });
+      if (changed) { setReminders(next); storageSet("nova:reminders", next); }
+    }, 4000);
+    return () => clearInterval(interval);
+  }, []);
+
+  const upcoming = reminders.filter((r) => !r.fired).sort((a, b) => new Date(a.time) - new Date(b.time));
+  const fired = reminders.filter((r) => r.fired);
+
+  const inputStyle = (extra) => ({ padding: "10px 12px", borderRadius: 6, border: `1px solid ${COLORS.paperLine}`, fontSize: 13, background: "#fff", color: COLORS.ink, outline: "none", ...extra });
+  const addBtnStyle = { display: "flex", alignItems: "center", gap: 6, padding: "10px 16px", borderRadius: 6, border: "none", background: COLORS.brass, color: "#fff", fontSize: 13, fontWeight: 500, cursor: "pointer" };
+  const iconBtnStyle = { border: "none", background: "transparent", color: COLORS.muted, cursor: "pointer", padding: 4, display: "flex" };
+  const chipBtnStyle = { padding: "6px 12px", borderRadius: 16, border: `1px solid ${COLORS.paperLine}`, background: "#fff", color: COLORS.ink, fontSize: 12, cursor: "pointer" };
+  const warnBanner = { display: "flex", gap: 8, background: "#F3E9D5", border: `1px solid ${COLORS.brass}`, color: "#5A4A1F", borderRadius: 6, padding: "10px 14px", fontSize: 13, marginBottom: 10 };
+
+  return (
+    <div style={{ fontFamily: "Inter, sans-serif", minHeight: "100vh", color: COLORS.ink, padding: "28px 14px 60px", backgroundColor: "#060714",
+      backgroundImage: ["radial-gradient(ellipse 900px 500px at 15% 10%, rgba(107,63,140,0.45), transparent 60%)","radial-gradient(ellipse 800px 500px at 85% 0%, rgba(47,90,140,0.4), transparent 55%)","radial-gradient(ellipse 900px 600px at 50% 100%, rgba(140,47,79,0.35), transparent 55%)","radial-gradient(1.5px 1.5px at 10% 15%, #fff, transparent)","radial-gradient(1px 1px at 25% 45%, #fff, transparent)","radial-gradient(1.5px 1.5px at 40% 10%, rgba(255,255,255,0.85), transparent)","radial-gradient(1px 1px at 60% 70%, #fff, transparent)","radial-gradient(1.5px 1.5px at 75% 30%, rgba(255,255,255,0.9), transparent)","radial-gradient(1px 1px at 90% 80%, #fff, transparent)"].join(", ") }}>
+      <style>{FONTS}</style>
+      <div style={{ maxWidth: 780, margin: "0 auto", background: COLORS.paper, borderRadius: 16, boxShadow: "0 30px 70px rgba(0,0,0,0.55)", padding: "0 20px 40px", overflow: "hidden" }}>
+        <header style={{ padding: "28px 0 0" }}>
+          <div style={{ background: `linear-gradient(155deg, ${COLORS.cover} 0%, #1D3B2C 55%, ${COLORS.cover} 100%)`, borderRadius: "12px 12px 0 0", padding: "26px 26px 18px", position: "relative", overflow: "hidden" }}>
+            <div style={{ position: "relative", display: "flex", justifyContent: "space-between", alignItems: "flex-end" }}>
+              <div>
+                <p style={{ margin: 0, color: COLORS.brassLight, fontFamily: "'IBM Plex Mono', monospace", fontSize: 11, letterSpacing: 3, textTransform: "uppercase" }}>Nova · Household ledger</p>
+                <h1 style={{ margin: "6px 0 0", color: "#F5F2E8", fontFamily: "'Source Serif 4', serif", fontWeight: 700, fontSize: 28 }}>Every rupee, accounted for.</h1>
+              </div>
+              {I.sparkle({ size: 22, stroke: COLORS.brassLight })}
+            </div>
+          </div>
+          <nav style={{ display: "flex", background: "#E4DEC7", borderRadius: "0 0 10px 10px", overflow: "hidden" }}>
+            {[["ledger", I.book, "Ledger"], ["nova", I.radio, "Nova"]].map(([key, icon, label]) => (
+              <button key={key} onClick={() => setTab(key)} style={{ flex: 1, padding: "12px 0", border: "none", background: tab === key ? "#F9F7EF" : "transparent", color: tab === key ? COLORS.ink : COLORS.muted, fontWeight: 500, fontSize: 14, display: "flex", alignItems: "center", justifyContent: "center", gap: 7, cursor: "pointer", borderBottom: tab === key ? `2px solid ${COLORS.brass}` : "2px solid transparent" }}>
+                {icon({ size: 16 })} {label}
+              </button>
+            ))}
+          </nav>
+        </header>
+
+        {tab === "ledger" && (
+          <section style={{ marginTop: 24 }}>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 18, alignItems: "center" }}>
+              {sheets.map((s, idx) => {
+                const c = SHEET_COLORS[idx % SHEET_COLORS.length]; const active = activeSheet === s;
+                return (
+                  <div key={s} style={{ display: "flex", alignItems: "center", borderRadius: 20, border: `1.5px solid ${active ? c.bg : COLORS.paperLine}`, background: active ? c.bg : c.light, overflow: "hidden" }}>
+                    <button onClick={() => setActiveSheet(s)} style={{ padding: "7px 12px 7px 14px", border: "none", background: "transparent", color: active ? "#fff" : c.bg, fontSize: 13, fontWeight: 500, cursor: "pointer" }}>{s}</button>
+                    {sheets.length > 1 && <button onClick={() => deleteSheet(s)} style={{ border: "none", background: "transparent", color: active ? "rgba(255,255,255,0.75)" : c.bg, cursor: "pointer", padding: "7px 10px 7px 2px", display: "flex" }}>{I.x({ size: 12 })}</button>}
+                  </div>
+                );
+              })}
+              {addingSheet ? (
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <input autoFocus value={newSheetName} onChange={(e) => setNewSheetName(e.target.value)} onKeyDown={(e) => e.key === "Enter" && addSheet()} placeholder="New account name" style={inputStyle({ borderRadius: 20, width: 160 })} />
+                  <button onClick={addSheet} style={{ ...iconBtnStyle, color: COLORS.green }}>{I.sparkle({ size: 16 })}</button>
+                  <button onClick={() => { setAddingSheet(false); setNewSheetName(""); }} style={iconBtnStyle}>{I.x({ size: 16 })}</button>
+                </div>
+              ) : (
+                <button onClick={() => setAddingSheet(true)} style={{ display: "flex", alignItems: "center", gap: 5, padding: "8px 14px", borderRadius: 20, border: `1.5px dashed ${COLORS.brass}`, background: "transparent", color: COLORS.brass, fontSize: 13, fontWeight: 500, cursor: "pointer" }}>{I.plus({ size: 14 })} Add account</button>
+              )}
+            </div>
+
+            <div style={{ background: "#fff", border: `1px solid ${COLORS.paperLine}`, borderTop: `3px solid ${COLORS.brass}`, borderRadius: 8, padding: "20px 22px", marginBottom: 20, display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 16 }}>
+              <div><div style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, color: COLORS.green, textTransform: "uppercase", letterSpacing: 1 }}>{I.up({ size: 14 })} In</div><div style={{ fontSize: 20, fontWeight: 600, color: COLORS.green, fontFamily: "'IBM Plex Mono', monospace", marginTop: 4 }}>{formatINR(totalIn)}</div></div>
+              <div><div style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, color: COLORS.red, textTransform: "uppercase", letterSpacing: 1 }}>{I.down({ size: 14 })} Out</div><div style={{ fontSize: 20, fontWeight: 600, color: COLORS.red, fontFamily: "'IBM Plex Mono', monospace", marginTop: 4 }}>{formatINR(totalOut)}</div></div>
+              <div><div style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, color: balance < 0 ? COLORS.red : COLORS.ink, textTransform: "uppercase", letterSpacing: 1 }}>{I.scale({ size: 14 })} Balance</div><div style={{ fontSize: 24, fontWeight: 600, color: balance < 0 ? COLORS.red : COLORS.ink, fontFamily: "'IBM Plex Mono', monospace", marginTop: 4 }}>{(balance < 0 ? "-" : "") + formatINR(balance)}</div></div>
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 10 }}>
+              <input ref={excelInputRef} type="file" accept=".xlsx,.xls,.csv" style={{ display: "none" }} onChange={(e) => { handleExcelImport(e.target.files[0]); e.target.value = ""; }} />
+              <button onClick={() => excelInputRef.current.click()} style={chipBtnStyle} disabled={importBusy}>{I.upload({ size: 13 })} {importBusy ? "Importing…" : `Import Excel into ${activeSheet}`}</button>
+            </div>
+            {importMsg && <div style={warnBanner}>{I.alert({ size: 16 })}<span>{importMsg}</span></div>}
+
+            <div style={{ display: "flex", gap: 8, marginBottom: 10, flexWrap: "wrap" }}>
+              <input placeholder="What was it for?" value={desc} onChange={(e) => setDesc(e.target.value)} style={inputStyle({ flex: "2 1 180px" })} />
+              <input placeholder="Amount" type="number" value={amount} onChange={(e) => setAmount(e.target.value)} style={inputStyle({ flex: "1 1 100px" })} />
+              <select value={type} onChange={(e) => setType(e.target.value)} style={inputStyle({ flex: "0 0 100px" })}><option value="out">Money out</option><option value="in">Money in</option></select>
+              <input type="date" value={date} onChange={(e) => setDate(e.target.value)} style={inputStyle({ flex: "0 0 150px" })} />
+              <button onClick={addEntry} style={addBtnStyle}>{I.plus({ size: 16 })} Add</button>
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 20 }}>
+              <input ref={fileInputRef} type="file" accept="image/*" capture="environment" style={{ display: "none" }} onChange={(e) => { handlePhotoSelect(e.target.files[0]); e.target.value = ""; }} />
+              <button onClick={() => fileInputRef.current.click()} style={chipBtnStyle} disabled={photoBusy}>{I.camera({ size: 13 })} {photoBusy ? "Processing…" : pendingPhoto ? "Retake bill photo" : "Attach bill photo"}</button>
+              {pendingPhoto && <><img src={pendingPhoto} style={{ width: 36, height: 36, objectFit: "cover", borderRadius: 4, border: `1px solid ${COLORS.paperLine}` }} /><button onClick={() => setPendingPhoto(null)} style={iconBtnStyle}>{I.x({ size: 14 })}</button></>}
+            </div>
+
+            <div style={{ border: `1px solid ${COLORS.paperLine}`, borderRadius: 6, overflow: "hidden" }}>
+              {sheetEntries.length === 0 && <div style={{ padding: "30px 20px", textAlign: "center", color: COLORS.muted, fontSize: 14 }}>Nothing logged in {activeSheet} yet.</div>}
+              {sheetEntries.map((e, i) => (
+                <div key={e.id} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "12px 18px", borderTop: i === 0 ? "none" : `1px solid ${COLORS.paperLine}`, background: i % 2 === 0 ? "#F9F7EF" : "transparent" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                    <span style={{ width: 8, height: 8, borderRadius: "50%", background: e.type === "in" ? COLORS.green : COLORS.red }} />
+                    <div><div style={{ fontSize: 14, fontWeight: 500 }}>{e.desc}</div><div style={{ fontSize: 12, color: COLORS.muted, fontFamily: "'IBM Plex Mono', monospace" }}>{e.date}</div></div>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+                    {e.hasReceipt && <button onClick={() => viewReceipt(e.id)} style={{ ...iconBtnStyle, color: COLORS.brass }}>{I.image({ size: 15 })}</button>}
+                    <span style={{ fontFamily: "'IBM Plex Mono', monospace", fontWeight: 600, color: e.type === "in" ? COLORS.green : COLORS.red, fontSize: 14 }}>{e.type === "in" ? "+" : "-"}{formatINR(e.amount)}</span>
+                    <button onClick={() => deleteEntry(e.id)} style={iconBtnStyle}>{I.trash({ size: 15 })}</button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {tab === "nova" && (
+          <section style={{ marginTop: 28 }}>
+            {!speechSupported && <div style={warnBanner}>{I.alert({ size: 16 })}<span>Voice capture isn't available in this browser. Type your reminder instead.</span></div>}
+            <div style={warnBanner}>{I.alert({ size: 16 })}<span>Nova can only alert you while this is open in a tab. Set a backup alarm for anything critical.</span></div>
+            <div style={{ display: "flex", flexDirection: "column", alignItems: "center", padding: "26px 0 10px" }}>
+              <div style={{ width: 30, height: 30, borderRadius: "50%", background: COLORS.cover, border: `1.5px solid ${COLORS.brass}`, color: COLORS.brassLight, display: "flex", alignItems: "center", justifyContent: "center", fontFamily: "'Source Serif 4', serif", fontSize: 13, fontWeight: 700, marginBottom: 10 }}>N</div>
+              <div style={{ position: "relative", width: 84, height: 84, display: "flex", alignItems: "center", justifyContent: "center" }}>
+                {listening && <><span style={{ position: "absolute", inset: 0, borderRadius: "50%", border: `2px solid ${COLORS.brass}`, animation: "novaRing 1.6s ease-out infinite" }} /><span style={{ position: "absolute", inset: 0, borderRadius: "50%", border: `2px solid ${COLORS.brass}`, animation: "novaRing2 1.6s ease-out 0.4s infinite" }} /></>}
+                <button onClick={toggleMic} disabled={!speechSupported} style={{ width: 84, height: 84, borderRadius: "50%", border: `2px solid ${COLORS.brass}`, background: listening ? COLORS.brass : "#fff", color: listening ? "#fff" : COLORS.brass, display: "flex", alignItems: "center", justifyContent: "center", cursor: speechSupported ? "pointer" : "not-allowed", position: "relative", zIndex: 1 }}>
+                  {listening ? I.square({ size: 26 }) : I.mic({ size: 26 })}
+                </button>
+              </div>
+              <p style={{ marginTop: 14, fontSize: 13, color: COLORS.muted }}>{listening ? "Listening… tap to stop" : "Tap and say your reminder"}</p>
+            </div>
+            <div style={{ background: "#fff", border: `1px solid ${COLORS.paperLine}`, borderRadius: 6, padding: "16px 18px", marginBottom: 18 }}>
+              <textarea value={transcript} onChange={(e) => setTranscript(e.target.value)} placeholder="Your reminder will appear here — or just type it." rows={2} style={{ width: "100%", border: "none", resize: "none", fontFamily: "'Source Serif 4', serif", fontSize: 16, color: COLORS.ink, outline: "none", background: "transparent" }} />
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 }}>
+                {[5, 10, 15, 30].map((m) => <button key={m} onClick={() => setQuickTime(m)} style={chipBtnStyle}>In {m} min</button>)}
+                <input type="datetime-local" value={reminderTime} onChange={(e) => setReminderTime(e.target.value)} style={inputStyle({ flex: "1 1 180px" })} />
+              </div>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 12 }}>
+                {notifPermission !== "granted" && typeof Notification !== "undefined" && <button onClick={requestNotif} style={{ ...chipBtnStyle, fontSize: 12 }}>Enable browser alerts</button>}
+                <div style={{ flex: 1 }} />
+                <button onClick={addReminder} style={addBtnStyle}>{I.bell({ size: 15 })} Set reminder</button>
+              </div>
+            </div>
+            {upcoming.length > 0 && <div style={{ marginBottom: 18 }}><p style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: 1.5, color: COLORS.muted, margin: "0 0 8px 2px" }}>Upcoming</p>{upcoming.map((r) => <ReminderRow key={r.id} r={r} onDelete={deleteReminder} />)}</div>}
+            {fired.length > 0 && <div><p style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: 1.5, color: COLORS.muted, margin: "0 0 8px 2px" }}>Already rang</p>{fired.slice(0, 8).map((r) => <ReminderRow key={r.id} r={r} onDelete={deleteReminder} muted />)}</div>}
+            {reminders.length === 0 && <p style={{ textAlign: "center", color: COLORS.muted, fontSize: 14, marginTop: 20 }}>No reminders yet. Tap the mic and tell Nova what to remember.</p>}
+          </section>
+        )}
+      </div>
+      {viewingPhoto && (
+        <div onClick={() => setViewingPhoto(null)} style={{ position: "fixed", inset: 0, background: "rgba(6,7,20,0.85)", display: "flex", alignItems: "center", justifyContent: "center", padding: 24, zIndex: 50 }}>
+          <div style={{ position: "relative", maxWidth: "100%", maxHeight: "100%" }}>
+            <img src={viewingPhoto} style={{ maxWidth: "100%", maxHeight: "80vh", borderRadius: 8 }} />
+            <button onClick={() => setViewingPhoto(null)} style={{ position: "absolute", top: -14, right: -14, width: 30, height: 30, borderRadius: "50%", border: "none", background: COLORS.brass, color: "#fff", display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer" }}>{I.x({ size: 16 })}</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
+  function ReminderRow({ r, onDelete, muted }) {
+    const d = new Date(r.time);
+    const timeStr = d.toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+    return (
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "12px 16px", background: muted ? "#EDE8D6" : "#fff", border: `1px solid ${COLORS.paperLine}`, borderRadius: 6, marginBottom: 8, opacity: muted ? 0.65 : 1 }}>
+        <div><div style={{ fontSize: 14, fontFamily: "'Source Serif 4', serif" }}>{r.text}</div><div style={{ fontSize: 12, color: COLORS.muted, display: "flex", alignItems: "center", gap: 4, marginTop: 2, fontFamily: "'IBM Plex Mono', monospace" }}>{I.clock({ size: 11 })} {timeStr}</div></div>
+        <button onClick={() => onDelete(r.id)} style={iconBtnStyle}>{I.trash({ size: 15 })}</button>
+      </div>
+    );
+  }
+}
+
+const root = ReactDOM.createRoot(document.getElementById("root"));
+root.render(<App />);
+</script>
+</body>
+</html>
